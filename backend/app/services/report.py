@@ -1,0 +1,129 @@
+"""
+PDF investigation report generation, built with ReportLab.
+Produces a single self-contained PDF summarizing one IOC search:
+verdict, score breakdown, and per-source enrichment findings.
+"""
+import io
+import json
+from datetime import datetime
+
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import LETTER
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import inch
+from reportlab.platypus import (
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
+
+from app.models.ioc import IOCSearch
+
+_VERDICT_COLORS = {
+    "critical": colors.HexColor("#dc2626"),
+    "high": colors.HexColor("#ea580c"),
+    "medium": colors.HexColor("#ca8a04"),
+    "low": colors.HexColor("#16a34a"),
+    "unknown": colors.HexColor("#6b7280"),
+}
+
+
+def build_report_pdf(search: IOCSearch) -> bytes:
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=LETTER,
+        topMargin=0.75 * inch, bottomMargin=0.75 * inch,
+        leftMargin=0.75 * inch, rightMargin=0.75 * inch,
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("SXTitle", parent=styles["Title"], textColor=colors.HexColor("#0f172a"))
+    h2 = ParagraphStyle("SXH2", parent=styles["Heading2"], textColor=colors.HexColor("#0f172a"), spaceBefore=16)
+    body = styles["BodyText"]
+
+    verdict_color = _VERDICT_COLORS.get(search.verdict, _VERDICT_COLORS["unknown"])
+
+    story = []
+    story.append(Paragraph("SentinelX Threat Intelligence Report", title_style))
+    story.append(Spacer(1, 4))
+    story.append(Paragraph(
+        f"Generated {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+        ParagraphStyle("sub", parent=body, textColor=colors.HexColor("#64748b")),
+    ))
+    story.append(Spacer(1, 16))
+
+    summary_table = Table(
+        [
+            ["Indicator", search.value],
+            ["Type", search.ioc_type.upper()],
+            ["Risk Score", f"{search.risk_score} / 100"],
+            ["Verdict", search.verdict.upper()],
+            ["Searched At", search.created_at.strftime("%Y-%m-%d %H:%M UTC")],
+        ],
+        colWidths=[1.6 * inch, 4.6 * inch],
+    )
+    summary_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#f1f5f9")),
+        ("TEXTCOLOR", (1, 2), (1, 2), colors.white),
+        ("BACKGROUND", (1, 2), (1, 2), verdict_color),
+        ("TEXTCOLOR", (1, 3), (1, 3), colors.white),
+        ("BACKGROUND", (1, 3), (1, 3), verdict_color),
+        ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    story.append(summary_table)
+
+    story.append(Paragraph("Score Breakdown", h2))
+    if search.score_factors:
+        rows = [["Factor", "Points", "Source"]]
+        for f in search.score_factors:
+            sign = f"+{f.points}" if f.points > 0 else str(f.points)
+            rows.append([f.label, sign, f.source or "-"])
+        score_table = Table(rows, colWidths=[3.9 * inch, 0.8 * inch, 1.5 * inch])
+        score_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ]))
+        story.append(score_table)
+    else:
+        story.append(Paragraph("No scoring factors recorded.", body))
+
+    story.append(Paragraph("Enrichment Source Findings", h2))
+    if search.sources:
+        for src in search.sources:
+            status_note = "" if src.status == "ok" else f" [{src.status}]"
+            story.append(Paragraph(f"<b>{src.source}</b>{status_note}", body))
+            story.append(Paragraph(src.summary or "No summary available.", body))
+            if src.raw_json:
+                try:
+                    parsed = json.loads(src.raw_json)
+                    if parsed:
+                        detail = ", ".join(f"{k}: {v}" for k, v in parsed.items())
+                        story.append(Paragraph(f"<font size=9 color='#64748b'>{detail}</font>", body))
+                except (ValueError, TypeError):
+                    pass
+            story.append(Spacer(1, 8))
+    else:
+        story.append(Paragraph("No enrichment sources were queried for this indicator.", body))
+
+    story.append(Spacer(1, 20))
+    story.append(Paragraph(
+        "Generated by SentinelX — AI-Powered Threat Intelligence Platform. "
+        "Scores are produced by a transparent rule-based engine and should "
+        "be used to prioritize, not replace, analyst judgment.",
+        ParagraphStyle("footer", parent=body, textColor=colors.HexColor("#94a3b8"), fontSize=8),
+    ))
+
+    doc.build(story)
+    return buffer.getvalue()
